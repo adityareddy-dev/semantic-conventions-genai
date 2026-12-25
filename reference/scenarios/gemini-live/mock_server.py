@@ -28,7 +28,8 @@ Server -> client turn sequence for one voice response:
 
 1. ``voiceActivity`` signals report ``ACTIVITY_START`` and ``ACTIVITY_END`` for
    the user's speech.
-2. ``{"serverContent": {"outputTranscription": {"text": ...}}}`` deltas -- the
+2. An empty ``{"serverContent": {}}``, then
+   ``{"serverContent": {"outputTranscription": {"text": ...}}}`` deltas -- the
    spoken audio transcript, streamed incrementally.
 3. ``{"serverContent": {"modelTurn": {"parts": [{"inlineData": ...}]}}}`` -- the
    generated audio (PCM) for the turn.
@@ -105,6 +106,8 @@ def _usage():
 
 
 async def _run_turn(ws):
+    # Gemini Live sends an empty message before the first output.
+    await _send(ws, {"serverContent": {}})
     for delta in TRANSCRIPT_DELTAS:
         await _send(ws, {"serverContent": {"outputTranscription": {"text": delta}}})
     await _send(
@@ -197,7 +200,10 @@ async def _handler(ws):
                         }
                     },
                 )
+                await _send_activity_end(ws)
                 await _send_input_transcription(ws)
+                # The user speaks again before any output, so the output's trigger is unclear.
+                await _send(ws, {"voiceActivity": {"type": "ACTIVITY_START", "audioOffset": "2s"}})
                 await _send_partial_output(ws)
                 await ws.close(code=1011, reason="mock connection failure")
                 return

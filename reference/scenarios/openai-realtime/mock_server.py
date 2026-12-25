@@ -19,8 +19,10 @@ standalone ``websockets`` asyncio server (not Flask) because the ``openai``
 realtime client uses the ``websockets`` library and needs a fully compatible
 server for permessage-deflate negotiation.
 
-The scenario selects the per-turn behavior by setting
-``response.metadata.mock_behavior`` on the ``response.create`` client event:
+The server answers each utterance with a ``complete`` response by itself until the
+client sets ``turn_detection.create_response`` to false. From then on the scenario
+selects the per-turn behavior by setting ``response.metadata.mock_behavior`` on the
+``response.create`` client event:
 
 - ``complete``      -> the turn finishes normally (``response.done`` completed).
 - ``function_call`` -> the generation emits a function-call output item and ends
@@ -77,6 +79,19 @@ def _usage():
     }
 
 
+async def _send_output_item_added(ws, response_id, item):
+    await _send(
+        ws,
+        {
+            "type": "response.output_item.added",
+            "event_id": _event_id(),
+            "response_id": response_id,
+            "output_index": 0,
+            "item": {"object": "realtime.item", "status": "in_progress", **item},
+        },
+    )
+
+
 async def _run_response(ws, behavior, tools, barge_in_received=None):
     response_id = f"resp_mock_realtime_{next(_response_counter):03d}"
     item_id = "item_mock_assistant_001"
@@ -93,6 +108,17 @@ async def _run_response(ws, behavior, tools, barge_in_received=None):
                 "type": "response.created",
                 "event_id": _event_id(),
                 "response": {"id": response_id, "object": "realtime.response", "status": "in_progress"},
+            },
+        )
+        await _send_output_item_added(
+            ws,
+            response_id,
+            {
+                "id": "item_mock_function_call_001",
+                "type": "function_call",
+                "name": tools[0]["name"],
+                "call_id": "call_mock_realtime_001",
+                "arguments": "",
             },
         )
         await _send(
@@ -135,6 +161,9 @@ async def _run_response(ws, behavior, tools, barge_in_received=None):
             "event_id": _event_id(),
             "response": {"id": response_id, "object": "realtime.response", "status": "in_progress"},
         },
+    )
+    await _send_output_item_added(
+        ws, response_id, {"id": item_id, "type": "message", "role": "assistant", "content": []}
     )
     for delta in ["It is ", "sunny and ", "about 72 degrees "]:
         await _send(
@@ -276,7 +305,6 @@ async def _run_failed_session(ws):
         message_type = message.get("type")
         if message_type == "input_audio_buffer.append":
             await _emit_user_vad(ws)
-        elif message_type == "response.create":
             await _send(
                 ws,
                 {
@@ -309,6 +337,7 @@ async def _handler(ws):
         "id": f"sess_mock_realtime_{connection_number:03d}",
         "model": "gpt-realtime",
         "output_modalities": ["audio"],
+        "audio": {"input": {"turn_detection": {"type": "server_vad", "create_response": True}}},
         "tools": [],
     }
     await _send(
@@ -340,6 +369,8 @@ async def _handler(ws):
                     barge_in_received.set()
                 else:
                     await _emit_user_vad(ws)
+                    if session["audio"]["input"]["turn_detection"]["create_response"]:
+                        response_tasks.create_task(_run_response(ws, "complete", session["tools"]))
                 previous_audio = audio
             elif message_type == "response.create":
                 response = message["response"]

@@ -16,7 +16,9 @@ speech-then-generation sequence. Three turns run inside the one session:
    voice-activity events -- the span starts at ``input_audio_buffer.speech_started``
    and ends at ``speech_stopped`` -- and the model response is a
    ``realtime_inference`` span carrying the audio-modality messages and audio
-   token usage.
+   token usage. The server starts this response by itself when the user stops
+   speaking, so ``time_to_first_chunk`` is measured from ``speech_stopped``. In the
+   later turns the application sends ``response.create``, which is then the start.
 2. An interrupted (barge-in) turn. While the model is still streaming its
    response, the server detects new user speech (``input_audio_buffer.speech_started``
    arrives mid-response) and cancels the generation. Because speech and
@@ -45,6 +47,7 @@ from collections import deque
 from contextlib import suppress
 from pathlib import Path
 from tempfile import mkdtemp
+from time import perf_counter
 from unittest.mock import patch
 
 from opentelemetry._logs import SeverityNumber
@@ -73,6 +76,12 @@ _duration = _reference_meter.create_histogram(
     "gen_ai.client.realtime_inference.duration",
     unit="s",
     description="GenAI client realtime inference operation duration.",
+    explicit_bucket_boundaries_advisory=[0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60],
+)
+_time_to_first_chunk = _reference_meter.create_histogram(
+    "gen_ai.client.realtime_inference.time_to_first_chunk",
+    unit="s",
+    description="Time from the trigger of a realtime generation to its first chunk.",
     explicit_bucket_boundaries_advisory=[0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60],
 )
 _input_tokens = _reference_meter.create_counter(
@@ -216,13 +225,16 @@ class _RealtimeDriver:
             "gen_ai.response.model": response_model,
         }
         # What the mock should do for each committed user utterance, in order:
-        # a normal answer, an interrupted answer, the interrupted turn's follow-up
-        # answer, then a tool call.
-        self._behaviors = deque(["complete", "interrupted", "complete", "function_call"])
+        # a normal answer that the server starts by itself (None), an interrupted
+        # answer, the interrupted turn's follow-up answer, then a tool call.
+        self._behaviors = deque([None, "interrupted", "complete", "function_call"])
         # User turns still to be started after a spoken answer completes.
         self._turns_remaining = 2
         self._speech_span = None
         self._gen = None
+        self._received_at = None
+        # When the next generation was triggered, if known.
+        self._triggered_at = None
         self._function_call = None
         self._pending_user_inputs = deque()
         self._done = False
@@ -263,11 +275,13 @@ class _RealtimeDriver:
         self.conn.send({"type": "input_audio_buffer.append", "audio": audio})
 
     def _dispatch(self, event):
+        self._received_at = perf_counter()
         handler = {
             "input_audio_buffer.speech_started": self._on_speech_started,
             "input_audio_buffer.speech_stopped": self._on_speech_stopped,
             "input_audio_buffer.committed": self._on_committed,
             "response.created": self._on_response_created,
+            "response.output_item.added": self._on_output_item_added,
             "response.output_audio_transcript.delta": self._on_transcript_delta,
             "response.output_audio.delta": self._on_audio_delta,
             "response.output_audio_transcript.done": self._on_transcript_done,
@@ -290,17 +304,18 @@ class _RealtimeDriver:
         self._speech_span = _reference_tracer.start_span("user_speech", attributes=attributes)
 
     def _on_speech_stopped(self, event):
+        self._triggered_at = self._received_at
         self._speech_span.end()
         self._speech_span = None
 
     def _on_committed(self, event):
-        # The user finished an utterance; ask the model to respond to it.
+        # The user finished an utterance. Ask the model to respond unless the server does that itself.
         behavior = self._behaviors.popleft()
-        # The tool-call turn inherits the session tools; the spoken turns disable them.
+        # The first and the tool-call turn inherit the session tools. The others disable them.
         self._start_generation(
             behavior,
             self._pending_user_inputs.popleft(),
-            tools=None if behavior == "function_call" else [],
+            tools=None if behavior in (None, "function_call") else [],
         )
 
     def _start_generation(self, behavior, input_messages, *, tools):
@@ -318,7 +333,9 @@ class _RealtimeDriver:
             "audio_deltas": [],
             "final_transcript": None,
         }
-        self.conn.response.create(response=response)
+        if behavior is not None:
+            self._triggered_at = perf_counter()
+            self.conn.response.create(response=response)
 
     def _on_response_created(self, event):
         attributes = _live_attributes(
@@ -360,14 +377,27 @@ class _RealtimeDriver:
         self._gen["span"] = span
         self._gen["start_time"] = start_time
         self._gen["response_id"] = response_id
+        self._gen["triggered_at"], self._triggered_at = self._triggered_at, None
+
+    def _record_first_chunk(self):
+        triggered_at = self._gen.pop("triggered_at", None)
+        if triggered_at is not None:
+            _time_to_first_chunk.record(self._received_at - triggered_at, self._metric_attributes)
+
+    def _on_output_item_added(self, event):
+        # A function call already has its name here, a message is still empty.
+        if event.item.type == "function_call":
+            self._record_first_chunk()
 
     def _on_transcript_delta(self, event):
+        self._record_first_chunk()
         self._gen["transcript_deltas"].append(event.delta)
         if self._gen["behavior"] == "interrupted" and not self._gen["barge_in_sent"]:
             self._gen["barge_in_sent"] = True
             self._send_user_audio(BARGE_IN_AUDIO_B64)
 
     def _on_audio_delta(self, event):
+        self._record_first_chunk()
         self._gen["audio_deltas"].append(base64.b64decode(event.delta))
 
     def _on_transcript_done(self, event):
@@ -466,6 +496,12 @@ class _RealtimeDriver:
         if status == "completed":
             if self._turns_remaining > 0:
                 self._turns_remaining -= 1
+                if gen["behavior"] is None:
+                    # From now on the application asks for each response.
+                    turn_detection = {"type": "server_vad", "create_response": False}
+                    self.conn.session.update(
+                        session={"type": "realtime", "audio": {"input": {"turn_detection": turn_detection}}}
+                    )
                 self._send_user_audio(INPUT_AUDIO_B64)
             else:
                 self._done = True
@@ -690,7 +726,19 @@ def main():
         websocket_base_url=_realtime_ws_url(MOCK_BASE_URL),
         api_key="mock-key",
     )
-    with patch.object(_duration, "record", wraps=_duration.record) as durations:
+    clock = itertools.count()
+
+    def slow_tool(function_call, run_tool=_execute_tool):
+        next(clock)
+        return run_tool(function_call)
+
+    with (
+        patch.object(_duration, "record", wraps=_duration.record) as durations,
+        patch.object(_time_to_first_chunk, "record", wraps=_time_to_first_chunk.record) as first_chunks,
+        # Each received event, each response.create and the tool move this clock by one second.
+        patch(f"{__name__}.perf_counter", side_effect=clock),
+        patch(f"{__name__}._execute_tool", slow_tool),
+    ):
         run_realtime_reference(client)
 
     generations = [
@@ -711,6 +759,11 @@ def main():
         duration, attributes = measurement.args
         assert duration == (span.end_time - span.start_time) / 1e9
         assert attributes == {key: span.attributes[key] for key in metric_keys if key in span.attributes}
+
+    # The first value starts at speech_stopped, the others at response.create. The
+    # last generation fails before its first chunk.
+    _, attributes = durations.call_args_list[0].args
+    assert [call.args for call in first_chunks.call_args_list] == [(value, attributes) for value in (4, 3, 3, 2, 3)]
 
     usage = "gen_ai.client.realtime_inference.usage."
     tokens = {

@@ -234,6 +234,38 @@ metrics:
         examples: ["realtime_inference"]
         note: SHOULD be `realtime_inference`.
       - ref_group: attributes.gen_ai.error
+  - name: gen_ai.client.realtime_inference.time_to_first_chunk
+    instrument: histogram
+    unit: "s"
+    brief: 'Time from the trigger of a realtime generation to its first chunk.'
+    note: |
+      Instrumentations SHOULD record this metric once per generation, when its first chunk is received. The generations to record by default are the same as for the [`gen_ai.realtime_inference.client`](/docs/gen-ai/registry/spans/gen_ai.realtime_inference.client.md) span. The chunk definition and the end of the measurement are the same as for [`gen_ai.response.time_to_first_chunk`](/docs/gen-ai/registry/README.md#gen-ai-response-time-to-first-chunk).
+
+      The measurement starts with the generation's trigger, when the client does one of the following:
+
+      - sends the message that triggers the generation, for example `response.create` in OpenAI Realtime, or `clientContent` with `turnComplete`, `realtimeInput` with `activityEnd` or `text` (not `audioStreamEnd`), or `toolResponse` in Gemini Live
+      - receives the server's signal that the user stopped speaking, for example `input_audio_buffer.speech_stopped` in OpenAI Realtime or `voiceActivity` with `ACTIVITY_END` in Gemini Live
+
+      If several triggers lead to one generation, such as two utterances, several tool results, or the end of speech followed by `response.create`, the last one counts. A trigger MUST NOT be used for another generation, even if it led to no output or arrived after its own generation's first chunk.
+
+      Instrumentations MUST NOT record this metric if no chunk is received, if no trigger was observed (for example, the server starts a generation proactively or after an idle timeout), or if the trigger cannot be matched to the generation.
+
+      The value includes time before the generation's span starts, so it cannot be derived from the span. It does not include the time the server takes to detect the end of speech, and can be close to 0 if the server already generates during that time.
+    stability: development
+    annotations:
+      markdown:
+        operation: gen_ai.client.realtime_inference
+      code_generation:
+        explicit_bucket_boundaries: [0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60]
+        metric_value_type: double
+    attributes:
+      - ref_group: metric_attributes.gen_ai
+      - ref: gen_ai.operation.name
+        annotations:
+          markdown:
+            omit_enum_table: true
+        examples: ["realtime_inference"]
+        note: SHOULD be `realtime_inference`.
   - name: gen_ai.client.inference.time_to_first_chunk
     instrument: histogram
     unit: "s"

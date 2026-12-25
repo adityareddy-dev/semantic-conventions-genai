@@ -82,6 +82,7 @@ Run `uv run update-reports` to regenerate.
 | [Client Embeddings Duration](reports/gen-ai-client-embeddings-duration-metric.md) | aws-bedrock, azure-ai-inference, azure-openai, cohere, google-genai, litellm, mistralai, openai |
 | [Client Embeddings Operation Input Tokens](reports/gen-ai-client-embeddings-operation-input-tokens-metric.md) | aws-bedrock, azure-ai-inference, azure-openai, cohere, litellm, mistralai, openai |
 | [Client Realtime Inference Duration](reports/gen-ai-client-realtime-inference-duration-metric.md) | google-genai, openai |
+| [Client Realtime Inference Time To First Chunk](reports/gen-ai-client-realtime-inference-time-to-first-chunk-metric.md) | google-genai, openai |
 | [Client Realtime Inference Usage Input Tokens](reports/gen-ai-client-realtime-inference-usage-input-tokens-metric.md) | google-genai, openai |
 | [Client Realtime Inference Usage Output Tokens](reports/gen-ai-client-realtime-inference-usage-output-tokens-metric.md) | google-genai, openai |
 | [Client Realtime Inference Cache Read Input Tokens](reports/gen-ai-client-realtime-inference-usage-cache-read-input-tokens-metric.md) | openai |

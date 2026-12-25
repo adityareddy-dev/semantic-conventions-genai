@@ -81,6 +81,7 @@ _METRICS = {
     "gen_ai.client.embeddings.duration": "Client Embeddings Duration",
     "gen_ai.client.embeddings.operation.input_tokens": "Client Embeddings Operation Input Tokens",
     "gen_ai.client.realtime_inference.duration": "Client Realtime Inference Duration",
+    "gen_ai.client.realtime_inference.time_to_first_chunk": "Client Realtime Inference Time To First Chunk",
     "gen_ai.client.realtime_inference.usage.input_tokens": "Client Realtime Inference Usage Input Tokens",
     "gen_ai.client.realtime_inference.usage.output_tokens": "Client Realtime Inference Usage Output Tokens",
     "gen_ai.client.realtime_inference.usage.cache_read.input_tokens": "Client Realtime Inference Cache Read Input Tokens",

@@ -31,7 +31,9 @@ the generations.
 
 The Gemini Developer API exposes ``voice_activity`` events, so each
 ``user_speech`` span is bounded by the provider's ``ACTIVITY_START`` and
-``ACTIVITY_END`` signals.
+``ACTIVITY_END`` signals. ``time_to_first_chunk`` is measured from ``ACTIVITY_END``,
+or from the tool result for the answer to a tool call. The second turn has no such
+measurement because its output arrives before ``ACTIVITY_END``.
 
 This proves that generic instrumentation of ``client.aio.live.connect`` can
 capture Gemini Live server-side generations, audio token usage, audio
@@ -42,10 +44,12 @@ boundaries for a full user-and-model exchange.
 
 import asyncio
 import base64
+import itertools
 import os
 import ssl
 import time
 from contextlib import suppress
+from time import perf_counter
 from unittest.mock import patch
 
 from opentelemetry._logs import SeverityNumber
@@ -71,6 +75,12 @@ _duration = _reference_meter.create_histogram(
     "gen_ai.client.realtime_inference.duration",
     unit="s",
     description="GenAI client realtime inference operation duration.",
+    explicit_bucket_boundaries_advisory=[0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60],
+)
+_time_to_first_chunk = _reference_meter.create_histogram(
+    "gen_ai.client.realtime_inference.time_to_first_chunk",
+    unit="s",
+    description="Time from the trigger of a realtime generation to its first chunk.",
     explicit_bucket_boundaries_advisory=[0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60],
 )
 _input_tokens = _reference_meter.create_counter(
@@ -256,6 +266,7 @@ async def _run_generation(
     input_messages,
     break_on_tool_call,
     speech_state,
+    triggered_at=None,
 ):
     """Dispatch speech and generation events for one server-side generation.
 
@@ -286,6 +297,9 @@ async def _run_generation(
                 attributes=attributes,
                 start_time=generation_start_time,
             )
+            # Gemini's first chunk starts the span.
+            if triggered_at is not None:
+                _time_to_first_chunk.record(received_at - triggered_at, metric_attributes)
             span.set_attribute("gen_ai.input.messages", input_messages)
             if config.temperature is not None:
                 span.set_attribute("gen_ai.request.temperature", config.temperature)
@@ -309,11 +323,14 @@ async def _run_generation(
 
     try:
         async for message in session.receive():
+            received_at = perf_counter()
             voice_activity = message.voice_activity
             if voice_activity is not None:
                 if voice_activity.voice_activity_type == types.VoiceActivityType.ACTIVITY_START:
                     if speech_state.span is not None:
                         raise RuntimeError("Received ACTIVITY_START before ACTIVITY_END")
+                    # An earlier trigger can't be matched to this generation.
+                    triggered_at = None
                     speech_state.span = _reference_tracer.start_span(
                         "user_speech",
                         attributes={
@@ -324,6 +341,7 @@ async def _run_generation(
                 elif voice_activity.voice_activity_type == types.VoiceActivityType.ACTIVITY_END:
                     if speech_state.span is None:
                         raise RuntimeError("Received ACTIVITY_END without ACTIVITY_START")
+                    triggered_at = received_at
                     speech_state.span.end()
                     speech_state.span = None
 
@@ -599,6 +617,7 @@ async def run_gemini_live_reference():
                 speech_state=speech_state,
             )
             result = _execute_tool(function_call)
+            triggered_at = perf_counter()
             await session.send_tool_response(
                 function_responses=[
                     types.FunctionResponse(id=function_call["id"], name=function_call["name"], response=result)
@@ -613,6 +632,7 @@ async def run_gemini_live_reference():
                 _tool_result_message(function_call, result),
                 break_on_tool_call=False,
                 speech_state=speech_state,
+                triggered_at=triggered_at,
             )
             if speech_state.span is not None:
                 raise RuntimeError("Gemini Live session ended before ACTIVITY_END")
@@ -643,7 +663,19 @@ def main():
     span_exporter = InMemorySpanExporter()
     tp.add_span_processor(SimpleSpanProcessor(span_exporter))
 
-    with patch.object(_duration, "record", wraps=_duration.record) as durations:
+    clock = itertools.count()
+
+    def slow_tool(function_call, run_tool=_execute_tool):
+        next(clock)
+        return run_tool(function_call)
+
+    with (
+        patch.object(_duration, "record", wraps=_duration.record) as durations,
+        patch.object(_time_to_first_chunk, "record", wraps=_time_to_first_chunk.record) as first_chunks,
+        # Each received message, the tool and its sent result move this clock by one second.
+        patch(f"{__name__}.perf_counter", side_effect=clock),
+        patch(f"{__name__}._execute_tool", slow_tool),
+    ):
         asyncio.run(run_gemini_live_reference())
 
     # The generation that ends with the tool call has no duration.
@@ -666,6 +698,11 @@ def main():
         duration, attributes = measurement.args
         assert duration == (span.end_time - span.start_time) / 1e9
         assert attributes == {key: span.attributes[key] for key in metric_keys if key in span.attributes}
+
+    # The first answer and the tool call are measured from ACTIVITY_END, the last answer
+    # from the tool result. The two generations that start while the user speaks have no value.
+    _, attributes = durations.call_args_list[0].args
+    assert [call.args for call in first_chunks.call_args_list] == [(value, attributes) for value in (2, 1, 2)]
 
     usage = "gen_ai.client.realtime_inference.usage."
     tokens = {

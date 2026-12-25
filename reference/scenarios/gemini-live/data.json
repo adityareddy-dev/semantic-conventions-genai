@@ -55,6 +55,13 @@
       "server.address",
       "server.port"
     ],
+    "gen_ai.client.realtime_inference.time_to_first_chunk": [
+      "gen_ai.operation.name",
+      "gen_ai.provider.name",
+      "gen_ai.request.model",
+      "server.address",
+      "server.port"
+    ],
     "gen_ai.client.realtime_inference.usage.input_tokens": [
       "gen_ai.operation.name",
       "gen_ai.provider.name",

@@ -13,6 +13,7 @@ Part of [Client Inference](/docs/gen-ai/client-inference.md) operation.
 
 **[1]:** Represents the end-to-end duration of a model inference operation, measured from when the client issues the inference request to when the response is fully received or the operation ends with an error or cancellation.
 When this metric is reported alongside a `gen_ai.client.inference` span, the metric value SHOULD be the same as the span duration.
+A stream that the caller neither reads to the end nor closes can last until the stream object is garbage-collected, so its duration is effectively random regardless of its `gen_ai.response.status_code`. Instrumentations SHOULD still record it.
 When the entire response is served from a response cache, instrumentations SHOULD record the observed duration of the cached call with `gen_ai.response.cached` set to `true`.
 
 This metric SHOULD be specified with [ExplicitBucketBoundaries](https://github.com/open-telemetry/opentelemetry-specification/blob/v1.55.0/specification/metrics/api.md#instrument-advisory-parameters) of `[0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60]`.
@@ -58,11 +59,12 @@ applicable `aws.bedrock.*` attributes and are not expected to include
 
 **[3] `error.type`:** The following `gen_ai.response.status_code` values SHOULD be treated as errors:
 
-- `failed` and `refusal`.
-- `cancelled` when reported by the provider or caused by an exception (not when a streaming response is not read to the end by the caller without an error).
+- `failed`, `refusal`, and `abandoned`.
+- `cancelled` when reported by the provider or caused by an exception (not when the caller closes a streaming response early without an error).
 
 `error.type` SHOULD be set to the first applicable value from the following list:
 
+- `abandoned` when `gen_ai.response.status_code` is `abandoned`.
 - The error code returned by the Generative AI provider or client library (including `gen_ai.response.status_reason` when the response status indicates an error).
 - The canonical name of the exception that occurred.
 - `gen_ai.response.status_code` when the response status indicates an error.
@@ -84,19 +86,25 @@ values map to this attribute.
 
 Instrumentations SHOULD leave this attribute unset when no provider response is
 received, except when a streaming response is not read to the end by the caller
-without an error and no status was already reported, in which case `cancelled`
-SHOULD be recorded.
+without an error and no final status was already reported, in which case `cancelled`
+SHOULD be recorded if the caller closed or disposed of the stream and `abandoned`
+otherwise. Leaving a loop that closes the stream, such as `for await` in JavaScript,
+counts as closing it.
 
 If multiple choices are observed with different outcomes, instrumentations SHOULD
-record the first applicable status in this order: `failed`, `cancelled`, `refusal`,
-`limit_reached`, `in_progress`, `tool_call`, `_OTHER`, `completed`.
+record the first applicable status in this order: `failed`, `cancelled`, `abandoned`,
+`refusal`, `limit_reached`, `in_progress`, `tool_call`, `_OTHER`, `completed`.
 
 In a streaming response, if an observed choice receives no finish reason before
 the stream ends, treat its outcome as:
 
 - `failed` if the stream ended with an error.
 - `cancelled` if the caller closed the stream early without an error.
+- `abandoned` if the stream had no error and the caller neither read it to the end nor closed it.
 - `completed` if the stream reached EOF without an error.
+
+Abandoned streams can usually be detected only when the stream object is
+garbage-collected, so detection is not guaranteed.
 
 **[7] `server.port`:** When observed from the client side, and when communicating through an intermediary, `server.port` SHOULD represent the server port behind any intermediaries, for example proxies, if it's available.
 
@@ -219,6 +227,7 @@ reported following their own conventions.
 | Value | Description | Stability |
 | --- | --- | --- |
 | `_OTHER` | A response status not covered by the other well-known values. | ![Development](https://img.shields.io/badge/-development-blue) |
+| `abandoned` | The streaming response was neither read to the end nor closed by the caller. | ![Development](https://img.shields.io/badge/-development-blue) |
 | `cancelled` | The response generation was cancelled before it completed. | ![Development](https://img.shields.io/badge/-development-blue) |
 | `completed` | The response finished generating normally. | ![Development](https://img.shields.io/badge/-development-blue) |
 | `failed` | The response generation failed with an error. | ![Development](https://img.shields.io/badge/-development-blue) |

@@ -237,11 +237,11 @@ spans:
       automatic retries, until the response is fully received or the operation fails
       or is cancelled.
 
-      For streaming responses, the span ends when the stream completes, fails, or is
-      closed by the caller. Instrumentation SHOULD set the `gen_ai.usage.*` attributes
-      from the token usage the provider reported before then, including usage reported
-      after the last output chunk. If the stream ends early, these counts can be lower
-      than the tokens actually used.
+      For streaming responses, the span ends when the stream completes, fails, is closed
+      by the caller, or is detected as abandoned. Instrumentation SHOULD set the
+      `gen_ai.usage.*` attributes from the token usage the provider reported before then,
+      including usage reported after the last output chunk. If the stream ends early, these
+      counts can be lower than the tokens actually used.
 
       For background generations, instrumentations SHOULD NOT record this span for the call
       that only starts the generation, and SHOULD, when possible, record it for the full
@@ -672,9 +672,11 @@ spans:
         note: >
           A fetched response with status `cancelled`, `failed`, or `refusal` SHOULD NOT
           mark the `fetch_response` span as an error. Instrumentations SHOULD set span
-          status `Error` only if the fetch request itself fails or is cancelled. If a
-          fetched stream is closed early after the provider already reported a status,
-          instrumentations SHOULD preserve that reported status.
+          status `Error` only if the fetch request itself fails or is cancelled, or if
+          the fetched stream is abandoned before a final status arrives, in which case
+          `error.type` SHOULD be `abandoned`. If a fetched stream is closed early or
+          abandoned after the provider already reported a status, instrumentations
+          SHOULD preserve that reported status.
       - ref: gen_ai.response.status_reason
         brief: The raw lifecycle status or finish reason of the fetched response.
         requirement_level:

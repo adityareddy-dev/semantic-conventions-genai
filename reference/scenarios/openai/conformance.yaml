@@ -151,3 +151,30 @@ scenarios:
             gen_ai.operation.name: chat
             gen_ai.response.status_code: cancelled
           type: gen_ai.client.inference
+  abandoned_stream:
+    run: uv run --frozen --python 3.12 --project . python -c 'import scenario; scenario.main(abandoned_stream=True)'
+    metrics:
+      - gen_ai.client.inference.duration
+      - gen_ai.client.inference.operation.input_tokens
+      - gen_ai.client.inference.operation.output_tokens
+    expected_violations:
+      - id: genai_expected_attribute_missing
+        context:
+          missing_attribute: gen_ai.usage.input_tokens
+          operation: chat
+        reason: Caller drops the stream before the provider reports usage.
+      - id: genai_expected_attribute_missing
+        context:
+          missing_attribute: gen_ai.usage.output_tokens
+          operation: chat
+        reason: Caller drops the stream before the provider reports usage.
+    spans:
+      - match:
+          attributes:
+            gen_ai.operation.name: chat
+          type: gen_ai.client.inference
+        expect:
+          count: 1
+          attributes:
+            error.type: abandoned
+            gen_ai.response.status_code: abandoned

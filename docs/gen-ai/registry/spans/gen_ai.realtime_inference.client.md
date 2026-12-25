@@ -119,11 +119,12 @@ applicable `aws.bedrock.*` attributes and are not expected to include
 
 **[3] `error.type`:** The following `gen_ai.response.status_code` values SHOULD be treated as errors:
 
-- `failed` and `refusal`.
-- `cancelled` when reported by the provider or caused by an exception (not when a streaming response is not read to the end by the caller without an error).
+- `failed`, `refusal`, and `abandoned`.
+- `cancelled` when reported by the provider or caused by an exception (not when the caller closes a streaming response early without an error).
 
 `error.type` SHOULD be set to the first applicable value from the following list:
 
+- `abandoned` when `gen_ai.response.status_code` is `abandoned`.
 - The error code returned by the Generative AI provider or client library (including `gen_ai.response.status_reason` when the response status indicates an error).
 - The canonical name of the exception that occurred.
 - `gen_ai.response.status_code` when the response status indicates an error.
@@ -446,6 +447,7 @@ reported following their own conventions.
 | Value | Description | Stability |
 | --- | --- | --- |
 | `_OTHER` | A response status not covered by the other well-known values. | ![Development](https://img.shields.io/badge/-development-blue) |
+| `abandoned` | The streaming response was neither read to the end nor closed by the caller. | ![Development](https://img.shields.io/badge/-development-blue) |
 | `cancelled` | The response generation was cancelled before it completed. | ![Development](https://img.shields.io/badge/-development-blue) |
 | `completed` | The response finished generating normally. | ![Development](https://img.shields.io/badge/-development-blue) |
 | `failed` | The response generation failed with an error. | ![Development](https://img.shields.io/badge/-development-blue) |

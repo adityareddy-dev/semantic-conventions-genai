@@ -20,11 +20,12 @@ attribute_groups:
         note: |
           The following `gen_ai.response.status_code` values SHOULD be treated as errors:
 
-          - `failed` and `refusal`.
-          - `cancelled` when reported by the provider or caused by an exception (not when a streaming response is not read to the end by the caller without an error).
+          - `failed`, `refusal`, and `abandoned`.
+          - `cancelled` when reported by the provider or caused by an exception (not when the caller closes a streaming response early without an error).
 
           `error.type` SHOULD be set to the first applicable value from the following list:
 
+          - `abandoned` when `gen_ai.response.status_code` is `abandoned`.
           - The error code returned by the Generative AI provider or client library (including `gen_ai.response.status_reason` when the response status indicates an error).
           - The canonical name of the exception that occurred.
           - `gen_ai.response.status_code` when the response status indicates an error.

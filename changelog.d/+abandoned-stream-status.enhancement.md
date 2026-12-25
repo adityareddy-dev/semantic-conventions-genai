@@ -1,0 +1,1 @@
+Add `abandoned` to the `gen_ai.response.status_code` well-known values for streaming responses that the caller neither reads to the end nor closes, and report them as errors with `error.type` set to `abandoned`.

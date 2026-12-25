@@ -189,6 +189,7 @@ def record_inference_usage(usage, metric_attributes, *, record_missing=False, er
 _STATUS_CODE_PRECEDENCE = (
     "failed",
     "cancelled",
+    "abandoned",
     "refusal",
     "limit_reached",
     "in_progress",
@@ -230,6 +231,7 @@ def stream_chat_response_status(
     observed_indexes=(),
     *,
     closed_early=False,
+    abandoned=False,
     has_error=False,
 ):
     """Map streamed Chat Completions choice outcomes to (status_code, status_reason)."""
@@ -248,6 +250,8 @@ def stream_chat_response_status(
             status_codes.append("failed")
         elif closed_early:
             status_codes.append("cancelled")
+        elif abandoned:
+            status_codes.append("abandoned")
         elif index in refusal_indexes:
             status_codes.append("refusal")
         else:
@@ -1099,6 +1103,202 @@ def run_chat_streaming_reference(client, *, close_early=False):
                 error_type=error_type,
             )
             print(f"    -> {text[:60]}")
+
+
+class _ObservedChatStream:
+    """End the span of a chat stream once: when it is read to the end, fails, is closed, or is finalized.
+
+    Refusals, chunk timing, and message content are covered by `run_chat_streaming_reference`.
+    """
+
+    def __init__(self, stream, span, started_at, metric_attributes):
+        self._stream = stream
+        self._span = span
+        self._started_at = started_at
+        self._metric_attributes = metric_attributes
+        self._finish_reasons_by_index = {}
+        self._observed_indexes = set()
+        self._usage = {}
+        self._ended = False
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        try:
+            chunk = next(self._stream)
+        except StopIteration:
+            self._end()
+            raise
+        except Exception as error:
+            self._end(error=error)
+            raise
+        self._span.set_attribute("gen_ai.response.id", chunk.id)
+        self._metric_attributes["gen_ai.response.model"] = chunk.model
+        if chunk.service_tier is not None:
+            self._metric_attributes["gen_ai.response.service_tier"] = chunk.service_tier
+        for choice in chunk.choices:
+            self._observed_indexes.add(choice.index)
+            if choice.finish_reason is not None:
+                self._finish_reasons_by_index[choice.index] = choice.finish_reason
+        if chunk.usage:
+            self._usage["gen_ai.usage.input_tokens"] = chunk.usage.prompt_tokens
+            self._usage["gen_ai.usage.output_tokens"] = chunk.usage.completion_tokens
+        return chunk
+
+    def close(self):
+        self._end(unfinished_status="cancelled")
+        self._stream.close()
+
+    def __del__(self):
+        self._end(unfinished_status="abandoned")
+
+    def _end(self, *, unfinished_status=None, error=None):
+        if self._ended:
+            return
+        self._ended = True
+        duration = perf_counter() - self._started_at
+        status_code, status_reason = stream_chat_response_status(
+            self._finish_reasons_by_index,
+            (),
+            self._observed_indexes,
+            closed_early=unfinished_status == "cancelled",
+            abandoned=unfinished_status == "abandoned",
+            has_error=error is not None,
+        )
+        # The caller can close or drop the stream before any choice arrives.
+        status_code = status_code or unfinished_status
+        error_type = None
+        if error is not None:
+            error_type = f"{type(error).__module__}.{type(error).__qualname__}"
+        elif status_code == "abandoned":
+            error_type = "abandoned"
+        attributes = dict(self._metric_attributes)
+        if status_code is not None:
+            attributes["gen_ai.response.status_code"] = status_code
+        if status_reason is not None:
+            attributes["gen_ai.response.status_reason"] = status_reason
+        if error_type is not None:
+            attributes["error.type"] = error_type
+            self._span.set_status(StatusCode.ERROR, error_type)
+        self._span.set_attributes({**attributes, **self._usage})
+        self._span.end()
+        _inference_duration.record(duration, attributes)
+        record_inference_usage(self._usage, self._metric_attributes, record_missing=True, error_type=error_type)
+
+
+def _open_chat_stream(client):
+    """Start a streaming chat completion and return the observed stream to the caller."""
+    request_model = "gpt-4o-mini"
+    host, port = mock_server_host_port(MOCK_BASE_URL)
+    metric_attributes = usage_metric_attributes(request_model, None, host, port)
+    span = _reference_tracer.start_span(
+        "chat gpt-4o-mini",
+        kind=SpanKind.CLIENT,
+        attributes={**metric_attributes, "gen_ai.request.stream": True, "openai.api.type": "chat_completions"},
+    )
+    started_at = perf_counter()
+    stream = client.chat.completions.create(
+        model=request_model,
+        messages=[{"role": "user", "content": "Tell me a joke."}],
+        stream=True,
+        stream_options={"include_usage": True},
+    )
+    return _ObservedChatStream(stream, span, started_at, metric_attributes)
+
+
+def run_chat_abandoned_stream_reference(client):
+    """Scenario: the caller reads part of a stream and drops it without closing it."""
+    print("  [chat_abandoned_stream] abandoned streaming chat completion (reference implementation)")
+    stream = _open_chat_stream(client)
+    for chunk in stream:
+        if chunk.choices[0].delta.content:
+            break
+    # Leaving the loop does not close the stream. In CPython, dropping its last reference finalizes it.
+    del stream
+
+
+def run_chat_stream_ending_checks():
+    """Check the span and metrics of chat streams that are read to the end, fail, are closed, or are abandoned."""
+    from contextlib import suppress
+    from unittest.mock import patch
+
+    import httpx2
+    import openai
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    exporter = InMemorySpanExporter()
+    tracer_provider = TracerProvider()
+    tracer_provider.add_span_processor(SimpleSpanProcessor(exporter))
+
+    def check_ending(
+        finish_reasons,
+        leave,
+        expected_duration,
+        expected_code,
+        expected_reason=None,
+        expected_error=None,
+        *,
+        stream_error=False,
+    ):
+        chunk = {"id": "chatcmpl-ending", "object": "chat.completion.chunk", "created": 0, "model": "gpt-4o-mini"}
+        choices = [
+            {"index": index, "delta": {"content": "Hello"}, "finish_reason": reason}
+            for index, reason in enumerate(finish_reasons)
+        ]
+        last_event = {**chunk, "choices": [], "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}}
+        if stream_error:
+            last_event = {"error": {"message": "stream failed", "type": "server_error"}}
+        events = [json.dumps({**chunk, "choices": choices}), json.dumps(last_event), "[DONE]"]
+        body = "".join(f"data: {event}\n\n" for event in events)
+        transport = httpx2.MockTransport(
+            lambda request: httpx2.Response(200, headers={"content-type": "text/event-stream"}, content=body.encode())
+        )
+        now = 0.0
+        exporter.clear()
+        with (
+            patch(f"{__name__}._reference_tracer", tracer_provider.get_tracer("gen_ai.reference")),
+            patch(f"{__name__}._inference_duration") as duration_metric,
+            patch(f"{__name__}.record_inference_usage") as record_usage,
+            patch(f"{__name__}.perf_counter", side_effect=lambda: now),
+            openai.OpenAI(
+                base_url=MOCK_BASE_URL, api_key="mock-key", http_client=httpx2.Client(transport=transport)
+            ) as client,
+        ):
+            stream = _open_chat_stream(client)
+            next(stream)
+            now = 1.0
+            if leave is not None:
+                with suppress(openai.APIError):
+                    leave(stream)
+            now = 60.0
+            del stream
+        (span,) = exporter.get_finished_spans()
+        assert span.status.status_code == (StatusCode.ERROR if expected_error else StatusCode.UNSET)
+        duration_metric.record.assert_called_once()
+        duration, metric_attributes = duration_metric.record.call_args.args
+        assert duration == expected_duration
+        assert record_usage.call_args.kwargs["error_type"] == expected_error
+        for attributes in (span.attributes, metric_attributes):
+            assert attributes.get("gen_ai.response.status_code") == expected_code
+            assert attributes.get("gen_ai.response.status_reason") == expected_reason
+            assert attributes.get("error.type") == expected_error
+
+    try:
+        check_ending(["stop"], list, 1.0, "completed", "stop")
+        check_ending([None], list, 1.0, "failed", None, "openai.APIError", stream_error=True)
+        check_ending([None], _ObservedChatStream.close, 1.0, "cancelled")
+        # A stream that is never closed lasts until it is finalized.
+        check_ending([None], None, 60.0, "abandoned", None, "abandoned")
+        check_ending([], None, 60.0, "abandoned", None, "abandoned")
+        check_ending(["content_filter", None], None, 60.0, "abandoned", "content_filter,", "abandoned")
+        # The provider reported a status for every choice before the stream was dropped.
+        check_ending(["stop"], None, 60.0, "completed", "stop")
+    finally:
+        tracer_provider.shutdown()
+    print("    -> chat stream ending checks passed")
 
 
 def run_chat_streaming_timing_checks():
@@ -2737,12 +2937,13 @@ def run_background_inference_checks():
     print("    -> background inference checks passed")
 
 
-def main(*, caller_close=False):
+def main(*, caller_close=False, abandoned_stream=False):
     print("=== Reference Implementation: OpenAI Reference Implementation ===")
 
     # Keep controlled-clock checks separate from the OTLP-exported reference run.
     run_chat_mixed_choice_checks()
     run_chat_streaming_timing_checks()
+    run_chat_stream_ending_checks()
     run_fetch_response_checks()
     run_background_inference_checks()
 
@@ -2754,6 +2955,11 @@ def main(*, caller_close=False):
 
     if caller_close:
         run_chat_streaming_reference(client, close_early=True)
+        flush_and_shutdown(tp, lp, mp)
+        return
+
+    if abandoned_stream:
+        run_chat_abandoned_stream_reference(client)
         flush_and_shutdown(tp, lp, mp)
         return
 

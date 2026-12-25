@@ -473,19 +473,25 @@ values map to this attribute.
 
 Instrumentations SHOULD leave this attribute unset when no provider response is
 received, except when a streaming response is not read to the end by the caller
-without an error and no status was already reported, in which case `cancelled`
-SHOULD be recorded.
+without an error and no final status was already reported, in which case `cancelled`
+SHOULD be recorded if the caller closed or disposed of the stream and `abandoned`
+otherwise. Leaving a loop that closes the stream, such as `for await` in JavaScript,
+counts as closing it.
 
 If multiple choices are observed with different outcomes, instrumentations SHOULD
-record the first applicable status in this order: `failed`, `cancelled`, `refusal`,
-`limit_reached`, `in_progress`, `tool_call`, `_OTHER`, `completed`.
+record the first applicable status in this order: `failed`, `cancelled`, `abandoned`,
+`refusal`, `limit_reached`, `in_progress`, `tool_call`, `_OTHER`, `completed`.
 
 In a streaming response, if an observed choice receives no finish reason before
 the stream ends, treat its outcome as:
 
 - `failed` if the stream ended with an error.
 - `cancelled` if the caller closed the stream early without an error.
+- `abandoned` if the stream had no error and the caller neither read it to the end nor closed it.
 - `completed` if the stream reached EOF without an error.
+
+Abandoned streams can usually be detected only when the stream object is
+garbage-collected, so detection is not guaranteed.
 
 **[37] `gen_ai.response.status_reason`:** Instrumentations SHOULD set this attribute to the low-cardinality finish reason
 or lifecycle status exactly as returned by the provider, without normalization.
@@ -826,6 +832,7 @@ reported following their own conventions.
 | Value | Description | Stability |
 | --- | --- | --- |
 | `_OTHER` | A response status not covered by the other well-known values. | ![Development](https://img.shields.io/badge/-development-blue) |
+| `abandoned` | The streaming response was neither read to the end nor closed by the caller. | ![Development](https://img.shields.io/badge/-development-blue) |
 | `cancelled` | The response generation was cancelled before it completed. | ![Development](https://img.shields.io/badge/-development-blue) |
 | `completed` | The response finished generating normally. | ![Development](https://img.shields.io/badge/-development-blue) |
 | `failed` | The response generation failed with an error. | ![Development](https://img.shields.io/badge/-development-blue) |

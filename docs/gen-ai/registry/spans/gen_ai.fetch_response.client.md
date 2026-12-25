@@ -89,7 +89,7 @@ Instrumentations SHOULD document the list of errors they report.
 
 **[7] `gen_ai.request.stream_cursor`:** The cursor identifying the last streamed event already received, used to resume a streamed fetch from that position. Maps to `starting_after` in the OpenAI Responses API and `last_event_id` in the Google GenAI Interactions API.
 
-**[8] `gen_ai.response.status_code`:** A fetched response with status `cancelled`, `failed`, or `refusal` SHOULD NOT mark the `fetch_response` span as an error. Instrumentations SHOULD set span status `Error` only if the fetch request itself fails or is cancelled. If a fetched stream is closed early after the provider already reported a status, instrumentations SHOULD preserve that reported status.
+**[8] `gen_ai.response.status_code`:** A fetched response with status `cancelled`, `failed`, or `refusal` SHOULD NOT mark the `fetch_response` span as an error. Instrumentations SHOULD set span status `Error` only if the fetch request itself fails or is cancelled, or if the fetched stream is abandoned before a final status arrives, in which case `error.type` SHOULD be `abandoned`. If a fetched stream is closed early or abandoned after the provider already reported a status, instrumentations SHOULD preserve that reported status.
 
 **[9] `server.port`:** When observed from the client side, and when communicating through an intermediary, `server.port` SHOULD represent the server port behind any intermediaries, for example proxies, if it's available.
 
@@ -277,6 +277,7 @@ and SHOULD be provided **at span creation time** (if provided at all):
 | Value | Description | Stability |
 | --- | --- | --- |
 | `_OTHER` | A response status not covered by the other well-known values. | ![Development](https://img.shields.io/badge/-development-blue) |
+| `abandoned` | The streaming response was neither read to the end nor closed by the caller. | ![Development](https://img.shields.io/badge/-development-blue) |
 | `cancelled` | The response generation was cancelled before it completed. | ![Development](https://img.shields.io/badge/-development-blue) |
 | `completed` | The response finished generating normally. | ![Development](https://img.shields.io/badge/-development-blue) |
 | `failed` | The response generation failed with an error. | ![Development](https://img.shields.io/badge/-development-blue) |

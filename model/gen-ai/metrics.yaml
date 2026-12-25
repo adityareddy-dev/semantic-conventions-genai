@@ -112,6 +112,10 @@ metrics:
       When this metric is reported alongside a `gen_ai.client.inference`
       span, the metric value SHOULD be the same as the span duration.
 
+      A stream that the caller neither reads to the end nor closes can last until the
+      stream object is garbage-collected, so its duration is effectively random regardless
+      of its `gen_ai.response.status_code`. Instrumentations SHOULD still record it.
+
       When the entire response is served from a response cache, instrumentations
       SHOULD record the observed duration of the cached call with
       `gen_ai.response.cached` set to `true`.

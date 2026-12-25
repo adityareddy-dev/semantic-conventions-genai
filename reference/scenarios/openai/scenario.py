@@ -9,7 +9,7 @@ from tempfile import mkdtemp
 from time import perf_counter
 
 from opentelemetry._logs import SeverityNumber
-from opentelemetry.trace import SpanKind, StatusCode
+from opentelemetry.trace import SpanKind, StatusCode, use_span
 from reference_shared import (
     ObservedStream,
     flush_and_shutdown,
@@ -1111,15 +1111,24 @@ class _ObservedChatStream:
     Refusals, chunk timing, and message content are covered by `run_chat_streaming_reference`.
     """
 
-    def __init__(self, stream, span, started_at, metric_attributes):
-        self._stream = stream
+    def __init__(self, client, request_model, span, metric_attributes):
         self._span = span
-        self._started_at = started_at
+        self._started_at = perf_counter()
         self._metric_attributes = metric_attributes
         self._finish_reasons_by_index = {}
         self._observed_indexes = set()
         self._usage = {}
         self._ended = False
+        try:
+            self._stream = client.chat.completions.create(
+                model=request_model,
+                messages=[{"role": "user", "content": "Tell me a joke."}],
+                stream=True,
+                stream_options={"include_usage": True},
+            )
+        except Exception as error:
+            self._end(error=error)
+            raise
 
     def __iter__(self):
         return self
@@ -1147,8 +1156,12 @@ class _ObservedChatStream:
         return chunk
 
     def close(self):
+        try:
+            self._stream.close()
+        except Exception as error:
+            self._end(error=error)
+            raise
         self._end(unfinished_status="cancelled")
-        self._stream.close()
 
     def __del__(self):
         self._end(unfinished_status="abandoned")
@@ -1171,6 +1184,12 @@ class _ObservedChatStream:
         error_type = None
         if error is not None:
             error_type = f"{type(error).__module__}.{type(error).__qualname__}"
+            with use_span(self._span, end_on_exit=False):
+                reference_event_logger().emit(
+                    event_name="gen_ai.client.inference.exception",
+                    severity_number=SeverityNumber.WARN,
+                    exception=error,
+                )
         elif status_code == "abandoned":
             error_type = "abandoned"
         attributes = dict(self._metric_attributes)
@@ -1197,14 +1216,7 @@ def _open_chat_stream(client):
         kind=SpanKind.CLIENT,
         attributes={**metric_attributes, "gen_ai.request.stream": True, "openai.api.type": "chat_completions"},
     )
-    started_at = perf_counter()
-    stream = client.chat.completions.create(
-        model=request_model,
-        messages=[{"role": "user", "content": "Tell me a joke."}],
-        stream=True,
-        stream_options={"include_usage": True},
-    )
-    return _ObservedChatStream(stream, span, started_at, metric_attributes)
+    return _ObservedChatStream(client, request_model, span, metric_attributes)
 
 
 def run_chat_abandoned_stream_reference(client):
@@ -1220,7 +1232,6 @@ def run_chat_abandoned_stream_reference(client):
 
 def run_chat_stream_ending_checks():
     """Check the span and metrics of chat streams that are read to the end, fail, are closed, or are abandoned."""
-    from contextlib import suppress
     from unittest.mock import patch
 
     import httpx2
@@ -1242,6 +1253,8 @@ def run_chat_stream_ending_checks():
         expected_error=None,
         *,
         stream_error=False,
+        create_error=False,
+        close_error=False,
     ):
         chunk = {"id": "chatcmpl-ending", "object": "chat.completion.chunk", "created": 0, "model": "gpt-4o-mini"}
         choices = [
@@ -1253,26 +1266,53 @@ def run_chat_stream_ending_checks():
             last_event = {"error": {"message": "stream failed", "type": "server_error"}}
         events = [json.dumps({**chunk, "choices": choices}), json.dumps(last_event), "[DONE]"]
         body = "".join(f"data: {event}\n\n" for event in events)
-        transport = httpx2.MockTransport(
-            lambda request: httpx2.Response(200, headers={"content-type": "text/event-stream"}, content=body.encode())
-        )
+
+        class Body(httpx2.SyncByteStream):
+            def __iter__(self):
+                yield body.encode()
+
+            def close(self):
+                if close_error:
+                    assert not exporter.get_finished_spans()
+                    raise httpx2.CloseError("close failed")
+
+        def respond(request):
+            if create_error:
+                raise httpx2.ConnectError("offline", request=request)
+            return httpx2.Response(200, headers={"content-type": "text/event-stream"}, stream=Body())
+
         now = 0.0
         exporter.clear()
         with (
             patch(f"{__name__}._reference_tracer", tracer_provider.get_tracer("gen_ai.reference")),
             patch(f"{__name__}._inference_duration") as duration_metric,
             patch(f"{__name__}.record_inference_usage") as record_usage,
+            patch(f"{__name__}.reference_event_logger") as logger,
             patch(f"{__name__}.perf_counter", side_effect=lambda: now),
             openai.OpenAI(
-                base_url=MOCK_BASE_URL, api_key="mock-key", http_client=httpx2.Client(transport=transport)
+                base_url=MOCK_BASE_URL,
+                api_key="mock-key",
+                max_retries=0,
+                http_client=httpx2.Client(transport=httpx2.MockTransport(respond)),
             ) as client,
         ):
-            stream = _open_chat_stream(client)
-            next(stream)
-            now = 1.0
-            if leave is not None:
-                with suppress(openai.APIError):
+            stream = None
+            try:
+                stream = _open_chat_stream(client)
+                next(stream)
+                now = 1.0
+                if leave is not None:
                     leave(stream)
+            except (openai.APIError, httpx2.CloseError) as error:
+                assert f"{type(error).__module__}.{type(error).__qualname__}" == expected_error
+                logger.return_value.emit.assert_called_once_with(
+                    event_name="gen_ai.client.inference.exception",
+                    severity_number=SeverityNumber.WARN,
+                    exception=error,
+                )
+            else:
+                assert not (create_error or close_error or stream_error)
+                logger.return_value.emit.assert_not_called()
             now = 60.0
             del stream
         (span,) = exporter.get_finished_spans()
@@ -1280,6 +1320,7 @@ def run_chat_stream_ending_checks():
         duration_metric.record.assert_called_once()
         duration, metric_attributes = duration_metric.record.call_args.args
         assert duration == expected_duration
+        record_usage.assert_called_once()
         assert record_usage.call_args.kwargs["error_type"] == expected_error
         for attributes in (span.attributes, metric_attributes):
             assert attributes.get("gen_ai.response.status_code") == expected_code
@@ -1288,6 +1329,11 @@ def run_chat_stream_ending_checks():
 
     try:
         check_ending(["stop"], list, 1.0, "completed", "stop")
+        check_ending([], None, 0.0, None, None, "openai.APIConnectionError", create_error=True)
+        check_ending([None], _ObservedChatStream.close, 1.0, "failed", None, "httpx2.CloseError", close_error=True)
+        check_ending(
+            ["stop"], _ObservedChatStream.close, 1.0, "completed", "stop", "httpx2.CloseError", close_error=True
+        )
         check_ending([None], list, 1.0, "failed", None, "openai.APIError", stream_error=True)
         check_ending([None], _ObservedChatStream.close, 1.0, "cancelled")
         # A stream that is never closed lasts until it is finalized.
